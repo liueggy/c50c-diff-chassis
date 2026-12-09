@@ -37,7 +37,94 @@ unsigned char chassis_link_info[6];
 extern volatile uint32_t damiao_position_bits;
 extern volatile uint32_t damiao_reply_count;
 
-/* Read xout only. This request cannot enable or move the motor. */
+static uint8_t Damiao_SendPosition(float position, uint8_t special)
+{
+    CanTxMsg message = {0};
+    const float speed = 0.2f;
+    message.StdId = 0x101U;
+    message.IDE = CAN_Id_Standard;
+    message.RTR = CAN_RTR_Data;
+    message.DLC = 8U;
+    if (special)
+    {
+        memset(message.Data, 0xff, 7U);
+        message.Data[7] = special;
+    }
+    else
+    {
+        memcpy(message.Data, &position, 4U);
+        memcpy(message.Data + 4, &speed, 4U);
+    }
+    return CAN_Transmit(CAN1, &message);
+}
+
+/* One relative step per hold. A release, timeout or stale reply exits motion. */
+static void Damiao_JogStep(uint32_t now, uint8_t fresh, uint32_t position_bits)
+{
+    static uint8_t state, mailbox;
+    static int8_t direction;
+    static uint32_t started, last_disable;
+    static float target;
+    float position;
+    int8_t request = ChassisControl_DamiaoJog(now);
+    memcpy(&position, &position_bits, sizeof(position));
+    if (state == 1U || state == 2U)
+    {
+        if (!fresh || request != direction || now - started >= 650U ||
+            (state == 1U && CAN_TransmitStatus(CAN1, mailbox) == CAN_TxStatus_Failed))
+        {
+            if (CAN_TransmitStatus(CAN1, mailbox) == CAN_TxStatus_Pending)
+                CAN_CancelTransmit(CAN1, mailbox);
+            state = 3U;
+            last_disable = now - 100U;
+        }
+        else if (state == 1U &&
+                 CAN_TransmitStatus(CAN1, mailbox) == CAN_TxStatus_Ok)
+        {
+            uint8_t position_mailbox = Damiao_SendPosition(target, 0U);
+            if (position_mailbox != CAN_TxStatus_NoMailBox)
+            {
+                mailbox = position_mailbox;
+                state = 2U;
+            }
+        }
+    }
+    if (state == 3U)
+    {
+        if (now - last_disable >= 100U)
+        {
+            last_disable = now;
+            mailbox = Damiao_SendPosition(0.0f, 0xFDU);
+            if (mailbox != CAN_TxStatus_NoMailBox) state = 4U;
+        }
+        return;
+    }
+    if (state == 4U)
+    {
+        uint8_t result = CAN_TransmitStatus(CAN1, mailbox);
+        if (result == CAN_TxStatus_Pending && now - last_disable >= 100U)
+        {
+            CAN_CancelTransmit(CAN1, mailbox);
+            state = 3U;
+        }
+        else if (result == CAN_TxStatus_Failed) state = 3U;
+        else if (result == CAN_TxStatus_Ok) state = 5U;
+        return;
+    }
+    if (state == 5U && request == 0) state = 0U;
+    if (state == 0U && request != 0 && fresh)
+    {
+        target = position + 0.05f * request;
+        /* Bench range in drive coordinates. This is not calibrated travel. */
+        if (position < -3.0f || position > 3.0f || target < -3.0f || target > 3.0f) return;
+        mailbox = Damiao_SendPosition(0.0f, 0xFCU);
+        if (mailbox == CAN_TxStatus_NoMailBox) return;
+        direction = request;
+        started = now;
+        state = 1U;
+    }
+}
+
 static void Damiao_DiagnosticStep(uint8_t *frame, uint32_t now)
 {
     static uint32_t last_poll, last_reply, seen_count;
@@ -52,6 +139,7 @@ static void Damiao_DiagnosticStep(uint8_t *frame, uint32_t now)
         seen_count = count;
         last_reply = now;
     }
+    Damiao_JogStep(now, (uint8_t)(seen_count != 0U && now - last_reply < 350U), bits);
     if (now - last_poll >= 200U)
     {
         CanTxMsg request = {0};

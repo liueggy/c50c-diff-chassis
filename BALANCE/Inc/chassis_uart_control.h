@@ -39,6 +39,7 @@ uint8_t ChassisUart_Status(void);
 void ChassisBluetooth_PushByte(uint8_t byte, uint32_t now_ms);
 void ChassisBluetooth_RxError(void);
 /* lift out: +1 up, -1 down, 0 hold (dynamic brake). */
+int8_t ChassisControl_DamiaoJog(uint32_t now);
 uint8_t ChassisControl_Step(uint32_t now_ms, uint8_t physical_allowed, float *vx, float *wz,
                          int8_t *lift);
 uint8_t ChassisControl_Status(void);

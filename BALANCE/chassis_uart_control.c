@@ -18,7 +18,7 @@ typedef struct
     uint8_t armed, status, physical_allowed_previous, release_requested;
     uint32_t last_valid_ms;
     float vx, wz;
-    int8_t lift;
+    int8_t lift, jog;
 } ChassisUartContext;
 
 static ChassisUartContext chassis_inputs[2];
@@ -44,6 +44,7 @@ static void ChassisContext_Disarm(ChassisUartContext *ctx, uint8_t status)
     ctx->vx = 0.0f;
     ctx->wz = 0.0f;
     ctx->lift = 0;
+    ctx->jog = 0;
     ctx->status = status;
 }
 
@@ -120,6 +121,23 @@ static void ChassisContext_AcceptFrame(ChassisUartContext *ctx, uint32_t now_ms)
     vx_mm_s = ChassisUart_ReadS16Be(&ctx->parser.byte[3]);
     vy_mm_s = ChassisUart_ReadS16Be(&ctx->parser.byte[5]);
     wz_mrad_s = ChassisUart_ReadS16Be(&ctx->parser.byte[7]);
+
+    ctx->jog = 0;
+    /* A dedicated hold frame stops wheels/lift and requires prior BLE ownership. */
+    if (ctx->parser.byte[1] == 0x20U || ctx->parser.byte[1] == 0x21U)
+    {
+        if (ctx == &chassis_inputs[1] && ctx->armed &&
+            ChassisControl_Source() == CHASSIS_SOURCE_BLUETOOTH &&
+            ctx->parser.byte[2] == 0U && vx_mm_s == 0 && vy_mm_s == 0 && wz_mrad_s == 0)
+        {
+            ctx->vx = ctx->wz = 0.0f;
+            ctx->lift = 0;
+            ctx->jog = ctx->parser.byte[1] == 0x20U ? -1 : 1;
+            ctx->last_valid_ms = received_ms;
+        }
+        ChassisContext_ClearParser(ctx);
+        return;
+    }
 
     if (((ctx->parser.byte[1] != 0U) && (ctx->parser.byte[1] != CHASSIS_COMMAND_RELEASE)) ||
         (ctx->parser.byte[2] != 0U) ||
@@ -401,6 +419,15 @@ uint8_t ChassisUart_LinkOnline(uint32_t now_ms)
 {
     return chassis_uart3_seen &&
         ChassisUart_Elapsed(now_ms, chassis_uart3_monitor.last_valid_ms) < 1000U;
+}
+
+int8_t ChassisControl_DamiaoJog(uint32_t now)
+{
+    ChassisUartContext *ctx = &chassis_inputs[1];
+    if (ChassisControl_Source() != CHASSIS_SOURCE_BLUETOOTH ||
+        !ctx->armed || now - ctx->last_valid_ms >= 150U)
+        return 0;
+    return ctx->jog;
 }
 
 uint8_t ChassisControl_Step(uint32_t now_ms, uint8_t allowed, float *vx, float *wz, int8_t *lift)
