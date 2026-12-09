@@ -1,5 +1,11 @@
 #include "can_callback.h"
 
+#if CHASSIS_ENABLED
+/* Single ISR writer; data_task snapshots this pair in a critical section. */
+volatile uint32_t damiao_position_bits;
+volatile uint32_t damiao_reply_count;
+#else
+
 //S21C数据
 static const uint8_t s21c_packetLen = sizeof(s21c_board);                           //数据长度
 static const uint8_t s21c_packetNum = (s21c_packetLen/7) + ((s21c_packetLen%7)!=0);//数据包号
@@ -7,14 +13,36 @@ static const uint16_t s21c_RecvDoneMask = (1<<s21c_packetNum)-1;                
 static uint8_t s21c_buffer[s21c_packetLen];                                          //存放解析数据的缓冲区
 static uint16_t s21c_RecvRealState = 0;
 
+ #endif
+
 void CAN1_RX0_IRQHandler(void)
 {
 	CanRxMsg RxMessage;   
 	
+#if !CHASSIS_ENABLED
 	u8 temp_rxbuf[8];
+#endif
 	
 	//读取CAN1 FIFO0邮箱的数据
 	CAN_Receive(CAN1, CAN_FIFO0, &RxMessage);
+#if CHASSIS_ENABLED
+    if (RxMessage.IDE == CAN_Id_Standard && RxMessage.RTR == CAN_RTR_Data &&
+        RxMessage.StdId == 0U && RxMessage.DLC == 8U &&
+        RxMessage.Data[0] == 1U && RxMessage.Data[1] == 0U &&
+        RxMessage.Data[2] == 0x33U && RxMessage.Data[3] == 0x51U)
+    {
+        uint32_t bits = (uint32_t)RxMessage.Data[4] |
+                        ((uint32_t)RxMessage.Data[5] << 8) |
+                        ((uint32_t)RxMessage.Data[6] << 16) |
+                        ((uint32_t)RxMessage.Data[7] << 24);
+        if ((bits & 0x7f800000UL) != 0x7f800000UL)
+        {
+            damiao_position_bits = bits;
+            ++damiao_reply_count;
+        }
+    }
+    return;
+#else
 	
 	//将数据读出缓冲区使用
 	memcpy(temp_rxbuf,RxMessage.Data,8);
@@ -97,4 +125,5 @@ void CAN1_RX0_IRQHandler(void)
 		}
 	}
 	
+#endif
 }

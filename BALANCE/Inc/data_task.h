@@ -101,6 +101,8 @@ static float* Kinematics_mec_4wd(float motorA,float motorB,float motorC,float mo
 static void data_transition(void);
 static void Usart1_SendTask(void);
 static void Usart3_SendTask(void);
+#if !CHASSIS_ENABLED
 static void CAN1_SendTask(void);
+#endif
 
 #endif

@@ -4,7 +4,7 @@
 #endif
 #if CHASSIS_ENABLED
 /* Single telemetry-task producer; UART4 IRQ is the only consumer. */
-#define CHASSIS_BLUETOOTH_TX_CAPACITY 28
+#define CHASSIS_BLUETOOTH_TX_CAPACITY 37
 static uint8_t bluetooth_tx_buffer[CHASSIS_BLUETOOTH_TX_CAPACITY];
 static volatile uint8_t bluetooth_tx_index;
 static volatile uint8_t bluetooth_tx_length;

@@ -105,7 +105,12 @@ void systemInit(void)
 		
 		//Initialize the CAN communication interface
 		//CAN通信接口初始化
+#if CHASSIS_ENABLED
+        /* APB1 42 MHz / (3 * (1 + 11 + 2)) = 1 Mbit/s. */
+        CAN1_Mode_Init(1,2,11,3,CAN_Mode_Normal);
+#else
 		CAN1_Mode_Init(1,3,3,6,0);
+#endif
 		
 		//Initialize motor speed control and, for controlling motor speed, PWM frequency 10kHz
 		//初始化电机速度控制以及，用于控制电机速度，PWM频率10KHZ

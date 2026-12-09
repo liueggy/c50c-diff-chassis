@@ -33,6 +33,48 @@ TaskHandle_t data_TaskHandle = NULL;
 unsigned char chassis_telem[CHASSIS_TELEM_SIZE];
 unsigned char chassis_link_info[6];
 
+#if CHASSIS_ENABLED
+extern volatile uint32_t damiao_position_bits;
+extern volatile uint32_t damiao_reply_count;
+
+/* Read xout only. This request cannot enable or move the motor. */
+static void Damiao_DiagnosticStep(uint8_t *frame, uint32_t now)
+{
+    static uint32_t last_poll, last_reply, seen_count;
+    uint32_t bits, count;
+    uint8_t i;
+    taskENTER_CRITICAL();
+    bits = damiao_position_bits;
+    count = damiao_reply_count;
+    taskEXIT_CRITICAL();
+    if (count != seen_count)
+    {
+        seen_count = count;
+        last_reply = now;
+    }
+    if (now - last_poll >= 200U)
+    {
+        CanTxMsg request = {0};
+        request.StdId = 0x7FFU;
+        request.IDE = CAN_Id_Standard;
+        request.RTR = CAN_RTR_Data;
+        request.DLC = 4U;
+        request.Data[0] = 1U;
+        request.Data[2] = 0x33U;
+        request.Data[3] = 0x51U;
+        last_poll = now;
+        (void)CAN_Transmit(CAN1, &request);
+    }
+    frame[0] = 0x5CU;
+    frame[1] = (uint8_t)(seen_count != 0U && now - last_reply < 800U);
+    for (i = 0; i < 4U; ++i) frame[i + 2U] = (uint8_t)(bits >> (8U * i));
+    frame[6] = (uint8_t)count;
+    frame[7] = 0U;
+    for (i = 0; i < 7U; ++i) frame[7] ^= frame[i];
+    frame[8] = 0xA7U;
+}
+#endif
+
 void data_task(void *pvParameters)
 {
 	 u32 lastWakeTime = getSysTickCnt();
@@ -49,13 +91,16 @@ void data_task(void *pvParameters)
 			Usart3_SendTask();
 #if CHASSIS_ENABLED
             {
-                uint8_t packet[CHASSIS_TELEM_SIZE + 6], i;
+                uint8_t packet[CHASSIS_TELEM_SIZE + 6 + 9], i;
                 for (i=0; i<CHASSIS_TELEM_SIZE; ++i) packet[i]=chassis_telem[i];
                 for (i=0; i<6; ++i) packet[CHASSIS_TELEM_SIZE+i]=chassis_link_info[i];
+                Damiao_DiagnosticStep(&packet[CHASSIS_TELEM_SIZE + 6], getSysTickCnt());
                 ChassisBluetooth_SendTelemetry(packet, sizeof(packet));
             }
 #endif
+#if !CHASSIS_ENABLED
 			CAN1_SendTask();
+#endif
 		}
 }
 
@@ -345,6 +390,7 @@ Output  : none
 入口参数：无
 返回  值：无
 **************************************************************************/
+#if !CHASSIS_ENABLED
 static void CAN1_SendTask(void)
 {
 	u8 CAN_SENT[8],i;
@@ -374,6 +420,7 @@ static void CAN1_SendTask(void)
 		CAN_Send_AutoRecharge();
 	}
 }
+#endif
 
 /*-------------------- Positive kinematics correlation function for each vehicle model ------------------------*/
 /*--------------------------------         各车型运动学正解相关函数          ------------------------------------*/
