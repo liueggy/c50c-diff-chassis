@@ -656,7 +656,7 @@ var damiaoLastRx=0;
 function applyDamiao(f){
   damiaoLastRx=now();
   var angle=new DataView(f.buffer,f.byteOffset,f.byteLength).getFloat32(2,true);
-  $('damiaoStatus').textContent=f[1]===1&&Number.isFinite(angle)?'CAN 有效 · '+angle.toFixed(3)+' rad · 回包计数 '+f[6]:'等待电机回包';
+  $('damiaoStatus').textContent=(f[1]&1)!==0&&Number.isFinite(angle)?'CAN 有效 · '+angle.toFixed(3)+' rad · 回包计数 '+f[6]:'等待电机回包';
 }
 setInterval(function(){if(!connected||mode!=='ble'||now()-damiaoLastRx>800)$('damiaoStatus').textContent='等待蓝牙回传';},200);
 function applyTelem(f){if(f.length!==22||f[21]!==0xa5||xorN(f,20)!==f[20])return;statusByte=f[1];metricTarget.v=u16(f,6)/1000;metricTarget.l=s16(f,2);metricTarget.r=s16(f,4);['ax','ay','az'].forEach(function(k,i){metricTarget[k]=s16(f,8+i*2);});['gx','gy','gz'].forEach(function(k,i){metricTarget[k]=s16(f,14+i*2);});lastRxAt=now();fresh=hasTelemetry=hasImu=true;enabled=!!(statusByte&32);ready=owner===4&&ownerStatus===1;if(!canDrive())clearGesture();renderStatus();}

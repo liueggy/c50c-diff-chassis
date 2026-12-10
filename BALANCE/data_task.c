@@ -37,10 +37,9 @@ unsigned char chassis_link_info[6];
 extern volatile uint32_t damiao_position_bits;
 extern volatile uint32_t damiao_reply_count;
 
-static uint8_t Damiao_SendPosition(float position, uint8_t special)
+static uint8_t Damiao_SendPosition(float position, float speed, uint8_t special)
 {
     CanTxMsg message = {0};
-    const float speed = 0.2f;
     message.StdId = 0x101U;
     message.IDE = CAN_Id_Standard;
     message.RTR = CAN_RTR_Data;
@@ -59,32 +58,67 @@ static uint8_t Damiao_SendPosition(float position, uint8_t special)
 }
 
 /* One relative step per hold. A release, timeout or stale reply exits motion. */
-static void Damiao_JogStep(uint32_t now, uint8_t fresh, uint32_t position_bits)
+static uint8_t Damiao_JogStep(uint32_t now, uint8_t fresh, uint32_t position_bits, uint8_t poll_due)
 {
-    static uint8_t state, mailbox;
+    static uint8_t state, mailbox, position_done;
     static int8_t direction;
+    static uint8_t active_mode, active_owner;
+    static float speed;
+    static uint32_t sent_seq;
     static uint32_t started, last_disable;
     static float target;
     float position;
-    int8_t request = ChassisControl_DamiaoJog(now);
+    ChassisGimbalCommand command;
+    uint8_t owner, mode;
+    int8_t request;
+    taskENTER_CRITICAL();
+    ChassisControl_DamiaoCommand(now, &command);
+    owner = ChassisControl_Source();
+    taskEXIT_CRITICAL();
+    mode = command.mode;
+    request = mode == CHASSIS_GIMBAL_MODE_JOG ? command.jog :
+              mode == CHASSIS_GIMBAL_MODE_VEL ? (command.vel_rad_s > 0.0f ? 1 : -1) :
+              mode == CHASSIS_GIMBAL_MODE_POS ? 1 : 0;
     memcpy(&position, &position_bits, sizeof(position));
+    if (state == 2U && !position_done && CAN_TransmitStatus(CAN1, mailbox) == CAN_TxStatus_Ok)
+        position_done = 1U;
     if (state == 1U || state == 2U)
     {
-        if (!fresh || request != direction || now - started >= 650U ||
-            (state == 1U && CAN_TransmitStatus(CAN1, mailbox) == CAN_TxStatus_Failed))
+        if (!fresh || request != direction || mode != active_mode || owner != active_owner ||
+            (mode == CHASSIS_GIMBAL_MODE_JOG && now - started >= 650U) ||
+            position < -2.95f || position > 2.95f ||
+            (mode == CHASSIS_GIMBAL_MODE_VEL &&
+             ((direction > 0 && position >= 2.94f) || (direction < 0 && position <= -2.94f))) ||
+            (!position_done && CAN_TransmitStatus(CAN1, mailbox) == CAN_TxStatus_Failed))
         {
-            if (CAN_TransmitStatus(CAN1, mailbox) == CAN_TxStatus_Pending)
+            if (!position_done && CAN_TransmitStatus(CAN1, mailbox) == CAN_TxStatus_Pending)
                 CAN_CancelTransmit(CAN1, mailbox);
             state = 3U;
             last_disable = now - 100U;
         }
-        else if (state == 1U &&
-                 CAN_TransmitStatus(CAN1, mailbox) == CAN_TxStatus_Ok)
+        else if ((state == 1U || (!poll_due && mode != CHASSIS_GIMBAL_MODE_JOG && sent_seq != command.seq)) &&
+                 (position_done || CAN_TransmitStatus(CAN1, mailbox) == CAN_TxStatus_Ok))
         {
-            uint8_t position_mailbox = Damiao_SendPosition(target, 0U);
+            uint8_t position_mailbox;
+            if (mode == CHASSIS_GIMBAL_MODE_POS)
+            {
+                target = command.target_rad;
+                speed = command.speed_rad_s;
+            }
+            else if (mode == CHASSIS_GIMBAL_MODE_VEL)
+            {
+                /* Short position horizon on a motor kept in position mode. */
+                target = position + command.vel_rad_s * 0.15f;
+                if (target > 2.95f) target = 2.95f;
+                if (target < -2.95f) target = -2.95f;
+                speed = command.vel_rad_s > 0 ? command.vel_rad_s : -command.vel_rad_s;
+            }
+            position_mailbox = Damiao_SendPosition(target, speed, 0U);
             if (position_mailbox != CAN_TxStatus_NoMailBox)
             {
                 mailbox = position_mailbox;
+                position_done = 0U;
+                sent_seq = command.seq;
                 state = 2U;
             }
         }
@@ -94,10 +128,10 @@ static void Damiao_JogStep(uint32_t now, uint8_t fresh, uint32_t position_bits)
         if (now - last_disable >= 100U)
         {
             last_disable = now;
-            mailbox = Damiao_SendPosition(0.0f, 0xFDU);
+            mailbox = Damiao_SendPosition(0.0f, 0.0f, 0xFDU);
             if (mailbox != CAN_TxStatus_NoMailBox) state = 4U;
         }
-        return;
+        return 0U;
     }
     if (state == 4U)
     {
@@ -109,20 +143,25 @@ static void Damiao_JogStep(uint32_t now, uint8_t fresh, uint32_t position_bits)
         }
         else if (result == CAN_TxStatus_Failed) state = 3U;
         else if (result == CAN_TxStatus_Ok) state = 5U;
-        return;
+        return 0U;
     }
     if (state == 5U && request == 0) state = 0U;
     if (state == 0U && request != 0 && fresh)
     {
-        target = position + 0.05f * request;
+        target = mode == CHASSIS_GIMBAL_MODE_JOG ? position + 0.05f * request : position;
+        speed = 0.2f;
         /* Bench range in drive coordinates. This is not calibrated travel. */
-        if (position < -3.0f || position > 3.0f || target < -3.0f || target > 3.0f) return;
-        mailbox = Damiao_SendPosition(0.0f, 0xFCU);
-        if (mailbox == CAN_TxStatus_NoMailBox) return;
+        if (position < -2.95f || position > 2.95f || target < -2.95f || target > 2.95f) return 1U;
+        mailbox = Damiao_SendPosition(0.0f, 0.0f, 0xFCU);
+        if (mailbox == CAN_TxStatus_NoMailBox) return 1U;
+        active_mode = mode;
+        active_owner = owner;
         direction = request;
         started = now;
+        position_done = 0U;
         state = 1U;
     }
+    return state != 1U && (state != 2U || position_done);
 }
 
 static void Damiao_DiagnosticStep(uint8_t *frame, uint32_t now)
@@ -139,8 +178,8 @@ static void Damiao_DiagnosticStep(uint8_t *frame, uint32_t now)
         seen_count = count;
         last_reply = now;
     }
-    Damiao_JogStep(now, (uint8_t)(seen_count != 0U && now - last_reply < 350U), bits);
-    if (now - last_poll >= 200U)
+    if (Damiao_JogStep(now, (uint8_t)(seen_count != 0U && now - last_reply < 350U), bits, now - last_poll >= 200U) &&
+        now - last_poll >= 200U)
     {
         CanTxMsg request = {0};
         request.StdId = 0x7FFU;
@@ -154,7 +193,7 @@ static void Damiao_DiagnosticStep(uint8_t *frame, uint32_t now)
         (void)CAN_Transmit(CAN1, &request);
     }
     frame[0] = 0x5CU;
-    frame[1] = (uint8_t)(seen_count != 0U && now - last_reply < 800U);
+    frame[1] = 0x80U | (uint8_t)(seen_count != 0U && now - last_reply < 800U);
     for (i = 0; i < 4U; ++i) frame[i + 2U] = (uint8_t)(bits >> (8U * i));
     frame[6] = (uint8_t)count;
     frame[7] = 0U;

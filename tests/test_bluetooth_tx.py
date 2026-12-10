@@ -28,13 +28,15 @@ void USART_ITConfig(struct Registers *port, int interrupt, int enabled)
 ''' + implementation + r'''
 int main(void)
 {
-    uint8_t data[28], replacement[28];
+    uint8_t data[37], replacement[37];
     int i, length;
-    for (i=0;i<28;++i) { data[i]=(uint8_t)(i+1); replacement[i]=99; }
+    for (i=0;i<37;++i) { data[i]=(uint8_t)(i+1); replacement[i]=99; }
     assert(!ChassisBluetooth_SendTelemetry(0, 22));
     assert(!ChassisBluetooth_SendTelemetry(data, 0));
-    assert(!ChassisBluetooth_SendTelemetry(data, 29));
-    for (length=22;length<=28;length+=6) {
+    assert(!ChassisBluetooth_SendTelemetry(data, 38));
+    const int lengths[] = {22, 28, 37};
+    for (int j=0;j<3;++j) {
+        length = lengths[j];
         assert(ChassisBluetooth_SendTelemetry(data, (uint8_t)length));
         assert(!ChassisBluetooth_SendTelemetry(replacement, (uint8_t)length));
         UART4->DR=200; UART4->SR=0;
@@ -60,4 +62,4 @@ with tempfile.TemporaryDirectory() as temporary:
     c_file.write_text(harness, encoding="ascii")
     subprocess.run(["gcc", "-std=c99", "-Wall", "-Wextra", "-Werror", str(c_file), "-o", str(exe_file)], check=True)
     subprocess.run([str(exe_file)], check=True)
-print("UART4 TX: complete 22/28-byte frames, busy isolation and IRQ guards passed")
+print("UART4 TX: complete 22/28/37-byte frames, busy isolation and IRQ guards passed")

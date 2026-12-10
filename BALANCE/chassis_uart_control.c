@@ -19,9 +19,12 @@ typedef struct
     uint32_t last_valid_ms;
     float vx, wz;
     int8_t lift, jog;
+    ChassisGimbalCommand gimbal;
 } ChassisUartContext;
 
 static ChassisUartContext chassis_inputs[2];
+static ChassisUartContext takeover_input;
+static uint8_t takeover_pending;
 /* Independent receive-only observer: never grants motion control. */
 static ChassisUartContext chassis_uart3_monitor;
 static uint8_t chassis_uart3_seen;
@@ -45,6 +48,7 @@ static void ChassisContext_Disarm(ChassisUartContext *ctx, uint8_t status)
     ctx->wz = 0.0f;
     ctx->lift = 0;
     ctx->jog = 0;
+    ctx->gimbal.mode = CHASSIS_GIMBAL_MODE_IDLE;
     ctx->status = status;
 }
 
@@ -122,19 +126,62 @@ static void ChassisContext_AcceptFrame(ChassisUartContext *ctx, uint32_t now_ms)
     vy_mm_s = ChassisUart_ReadS16Be(&ctx->parser.byte[5]);
     wz_mrad_s = ChassisUart_ReadS16Be(&ctx->parser.byte[7]);
 
-    ctx->jog = 0;
-    /* A dedicated hold frame stops wheels/lift and requires prior BLE ownership. */
-    if (ctx->parser.byte[1] == 0x20U || ctx->parser.byte[1] == 0x21U)
+    if (ctx == &takeover_input)
     {
-        if (ctx == &chassis_inputs[1] && ctx->armed &&
-            ChassisControl_Source() == CHASSIS_SOURCE_BLUETOOTH &&
-            ctx->parser.byte[2] == 0U && vx_mm_s == 0 && vy_mm_s == 0 && wz_mrad_s == 0)
+        if (ctx->parser.byte[1] == CHASSIS_COMMAND_BLE_TAKEOVER &&
+            ctx->parser.byte[2] == 0U && vx_mm_s == 0 && vy_mm_s == 0 && wz_mrad_s == 0 &&
+            now_ms - received_ms < 150U)
+            takeover_pending = 1U;
+        ChassisContext_ClearParser(ctx);
+        return;
+    }
+    ctx->jog = 0;
+    ctx->gimbal.mode = CHASSIS_GIMBAL_MODE_IDLE;
+    if (ctx->parser.byte[1] >= CHASSIS_COMMAND_GIMBAL_JOG_NEG &&
+        ctx->parser.byte[1] <= CHASSIS_COMMAND_GIMBAL_VEL)
+    {
+        uint8_t mode = ctx->parser.byte[1], arg = ctx->parser.byte[2];
+        uint8_t owns = (ctx == &chassis_inputs[0] && chassis_owner == CHASSIS_SOURCE_UART3) ||
+                       (ctx == &chassis_inputs[1] && chassis_owner == CHASSIS_SOURCE_BLUETOOTH);
+        if (owns && ctx->armed && vy_mm_s == 0 && wz_mrad_s == 0 && now_ms - received_ms < 150U)
         {
-            ctx->vx = ctx->wz = 0.0f;
-            ctx->lift = 0;
-            ctx->jog = ctx->parser.byte[1] == 0x20U ? -1 : 1;
-            ctx->last_valid_ms = received_ms;
+            if (mode <= CHASSIS_COMMAND_GIMBAL_JOG_POS && arg == 0U && vx_mm_s == 0)
+            {
+                ctx->jog = mode == CHASSIS_COMMAND_GIMBAL_JOG_NEG ? -1 : 1;
+                ctx->gimbal.mode = CHASSIS_GIMBAL_MODE_JOG;
+                ctx->gimbal.jog = ctx->jog;
+            }
+            else if (mode == CHASSIS_COMMAND_GIMBAL_POS &&
+                     vx_mm_s >= -CHASSIS_GIMBAL_MAX_POS_MRAD && vx_mm_s <= CHASSIS_GIMBAL_MAX_POS_MRAD &&
+                     arg <= CHASSIS_GIMBAL_MAX_SPEED_CRAD_S)
+            {
+                ctx->gimbal.mode = CHASSIS_GIMBAL_MODE_POS;
+                ctx->gimbal.target_rad = vx_mm_s / 1000.0f;
+                ctx->gimbal.speed_rad_s = (arg ? arg : CHASSIS_GIMBAL_DEFAULT_SPEED_CRAD_S) / 100.0f;
+            }
+            else if (mode == CHASSIS_COMMAND_GIMBAL_VEL && arg == 0U &&
+                     vx_mm_s >= -CHASSIS_GIMBAL_MAX_VEL_MRAD_S && vx_mm_s <= CHASSIS_GIMBAL_MAX_VEL_MRAD_S)
+            {
+                ctx->gimbal.mode = vx_mm_s ? CHASSIS_GIMBAL_MODE_VEL : CHASSIS_GIMBAL_MODE_STOP;
+                ctx->gimbal.vel_rad_s = vx_mm_s / 1000.0f;
+            }
+            else if (mode == CHASSIS_COMMAND_GIMBAL_VEL && arg == 1U && vx_mm_s == 0)
+                ctx->gimbal.mode = CHASSIS_GIMBAL_MODE_STOP;
+            if (ctx->gimbal.mode != CHASSIS_GIMBAL_MODE_IDLE)
+            {
+                ctx->vx = ctx->wz = 0.0f;
+                ctx->lift = 0;
+                ctx->last_valid_ms = received_ms;
+                ctx->gimbal.updated_ms = received_ms;
+                ++ctx->gimbal.seq;
+            }
+            else ChassisContext_Disarm(ctx, CHASSIS_UART_STATUS_RX_ERROR);
         }
+        ChassisContext_ClearParser(ctx);
+        return;
+    }
+    if (ctx == &chassis_inputs[1] && ctx->parser.byte[1] == CHASSIS_COMMAND_BLE_TAKEOVER)
+    {
         ChassisContext_ClearParser(ctx);
         return;
     }
@@ -243,6 +290,7 @@ static void ChassisContext_Reset(ChassisUartContext *ctx)
     ctx->armed = 0U;
     ctx->status = CHASSIS_UART_STATUS_WAIT_ZERO;
     ctx->physical_allowed_previous = 1U;
+    ctx->gimbal.mode = CHASSIS_GIMBAL_MODE_IDLE;
     ctx->last_valid_ms = 0U;
     ctx->vx = 0.0f;
     ctx->wz = 0.0f;
@@ -372,6 +420,8 @@ void ChassisUart_Reset(void)
 {
     ChassisContext_Reset(&chassis_uart3_monitor);
     chassis_uart3_seen = 0U;
+    ChassisContext_Reset(&takeover_input);
+    takeover_pending = 0U;
     ChassisContext_Reset(&chassis_inputs[0]);
     ChassisContext_Reset(&chassis_inputs[1]);
     chassis_owner = CHASSIS_SOURCE_NONE;
@@ -393,8 +443,9 @@ uint8_t ChassisUart_Status(void) { return chassis_inputs[0].status; }
 void ChassisBluetooth_PushByte(uint8_t byte, uint32_t now_ms)
 {
     ChassisContext_PushByte(&chassis_inputs[1], byte, now_ms);
+    ChassisContext_PushByte(&takeover_input, byte, now_ms);
 }
-void ChassisBluetooth_RxError(void) { ChassisContext_RxError(&chassis_inputs[1]); }
+void ChassisBluetooth_RxError(void) { ChassisContext_RxError(&chassis_inputs[1]); ChassisContext_RxError(&takeover_input); }
 
 /* Called in the control task, including while Bluetooth owns control or EN is off. */
 static void ChassisUart_UpdateLink(uint32_t now_ms)
@@ -421,13 +472,19 @@ uint8_t ChassisUart_LinkOnline(uint32_t now_ms)
         ChassisUart_Elapsed(now_ms, chassis_uart3_monitor.last_valid_ms) < 1000U;
 }
 
+void ChassisControl_DamiaoCommand(uint32_t now, ChassisGimbalCommand *out)
+{
+    ChassisUartContext *ctx = &chassis_inputs[chassis_owner == CHASSIS_SOURCE_BLUETOOTH ? 1 : 0];
+    *out = ctx->gimbal;
+    if (!chassis_owner || !ctx->armed || now - ctx->gimbal.updated_ms >= 150U)
+        out->mode = CHASSIS_GIMBAL_MODE_IDLE;
+}
+
 int8_t ChassisControl_DamiaoJog(uint32_t now)
 {
-    ChassisUartContext *ctx = &chassis_inputs[1];
-    if (ChassisControl_Source() != CHASSIS_SOURCE_BLUETOOTH ||
-        !ctx->armed || now - ctx->last_valid_ms >= 150U)
-        return 0;
-    return ctx->jog;
+    ChassisGimbalCommand command;
+    ChassisControl_DamiaoCommand(now, &command);
+    return command.mode == CHASSIS_GIMBAL_MODE_JOG ? command.jog : 0;
 }
 
 uint8_t ChassisControl_Step(uint32_t now_ms, uint8_t allowed, float *vx, float *wz, int8_t *lift)
@@ -439,6 +496,20 @@ uint8_t ChassisControl_Step(uint32_t now_ms, uint8_t allowed, float *vx, float *
     if (vx) *vx = 0.0f;
     if (wz) *wz = 0.0f;
     if (lift) *lift = CHASSIS_LIFT_HOLD;
+    takeover_pending = 0U;
+    ChassisContext_Step(&takeover_input, now_ms, allowed, 0, 0, 0);
+    if (allowed && takeover_pending)
+    {
+        ChassisContext_Step(&chassis_inputs[0], now_ms, 0, 0, 0, 0);
+        ChassisContext_Step(&chassis_inputs[1], now_ms, 0, 0, 0, 0);
+        chassis_inputs[1].physical_allowed_previous = 1U;
+        chassis_inputs[1].armed = 1U;
+        chassis_inputs[1].status = CHASSIS_UART_STATUS_ACTIVE;
+        chassis_inputs[1].last_valid_ms = now_ms;
+        chassis_owner = CHASSIS_SOURCE_BLUETOOTH;
+        chassis_control_status = CHASSIS_UART_STATUS_ACTIVE;
+        return 0;
+    }
     if (!allowed)
     {
         ChassisContext_Step(&chassis_inputs[0], now_ms, 0, &x[0], &z[0], &lf[0]);

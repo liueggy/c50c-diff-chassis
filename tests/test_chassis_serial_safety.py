@@ -10,6 +10,9 @@ def main():
     prefix = HARNESS.split("FUNCTIONS")[0]
     prefix += r'''
 #include "chassis_uart_control.h"
+enum { LIFT_UP = 1, LIFT_DOWN = 2 };
+static void LiftMotor_Set(int state) { (void)state; }
+static void LiftMotor_Brake(void) {}
 #define CONTROL_DELAY 1000
 #define _ROS_Control 1
 #define _APP_Control 4

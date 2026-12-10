@@ -71,7 +71,7 @@ static uint8_t step(uint32_t now_ms, uint8_t allowed,
 {
     float vx = 99.0f;
     float wz = 99.0f;
-    uint8_t running = ChassisUart_Step(now_ms, allowed, &vx, &wz);
+    uint8_t running = ChassisUart_Step(now_ms, allowed, &vx, &wz, 0);
     assert(fabsf(vx - expected_vx) < 0.00001f);
     assert(fabsf(wz - expected_wz) < 0.00001f);
     return running;
@@ -171,7 +171,7 @@ static void test_field_and_range_rejection(void)
 
     push_bytes(zero, CHASSIS_UART_FRAME_SIZE, 21U, 1U);
     assert(step(40U, 1U, 0.0f, 0.0f) == 1U);
-    make_frame(frame, 0, 1, 0);
+    make_frame(frame, 0, CHASSIS_UART_MAX_LIFT_MM_S + 1, 0);
     push_bytes(frame, CHASSIS_UART_FRAME_SIZE, 41U, 1U);
     assert(step(60U, 1U, 0.0f, 0.0f) == 0U);
 
